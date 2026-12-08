@@ -542,21 +542,29 @@ export function InvestigationWorkspace({
                   </div>
 
                   <div className="rounded-lg border border-slate-800 bg-[#0B1120] p-3 space-y-1.5">
-                    <div className="text-slate-400 font-medium">Stage 3 · Vector DB Policy RAG</div>
+                    <div className="text-slate-400 font-medium">Stage 3 · Hybrid RRF + Rerank RAG</div>
                     <div className="font-mono font-semibold text-blue-300">
                       {active.engine_meta.embedding_engine}
                     </div>
                     <p className="text-slate-300 leading-relaxed">
                       {active.engine_meta.embedding_role ||
-                        `Ranked ${active.engine_meta.vector_count_searched} SQLite policy clauses by cosine similarity.`}
+                        `Ranked ${active.engine_meta.vector_count_searched} policy records via hybrid retrieval.`}
                     </p>
                     <div className="pt-1 font-mono text-[11px] text-slate-500 space-y-0.5 tabular-nums">
+                      {active.engine_meta.retrieval_backend && (
+                        <div>Backend: {active.engine_meta.retrieval_backend}</div>
+                      )}
+                      {active.engine_meta.reranker_engine && (
+                        <div className="truncate" title={active.engine_meta.reranker_engine}>
+                          Rerank: {active.engine_meta.reranker_engine}
+                        </div>
+                      )}
                       {active.engine_meta.vector_dimension && (
                         <div>Embedding Dim: {active.engine_meta.vector_dimension}d</div>
                       )}
                       {typeof active.engine_meta.dense_hits_count === "number" && (
                         <div>
-                          Dense Cosine Hits: {active.engine_meta.dense_hits_count}/{active.retrieved_policies.length}
+                          Dense + Sparse Hits: {active.engine_meta.dense_hits_count}/{active.retrieved_policies.length}
                         </div>
                       )}
                     </div>
@@ -740,7 +748,7 @@ export function InvestigationWorkspace({
                     <div className="flex items-center gap-2">
                       <Database className="h-4 w-4 text-slate-300" />
                       <h3 className="font-display text-sm font-semibold text-slate-100">
-                        Vector DB Retrieval (Top {active.retrieved_policies.length} of {active.engine_meta.vector_count_searched})
+                        Hybrid RAG + Rerank (Top {active.retrieved_policies.length} of {active.engine_meta.vector_count_searched})
                       </h3>
                     </div>
                     <span className="font-mono text-xs text-slate-400">
@@ -749,7 +757,7 @@ export function InvestigationWorkspace({
                   </div>
 
                   <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                    {active.retrieved_policies.map((hit) => (
+                    {active.retrieved_policies.map((hit, idx) => (
                       <button
                         key={hit.policy_id}
                         type="button"
@@ -757,12 +765,23 @@ export function InvestigationWorkspace({
                         className="w-full rounded-lg border border-slate-800 bg-[#0B1120] p-2.5 text-left hover:border-slate-600 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2 text-xs">
-                          <span className="font-mono font-semibold text-blue-400">{hit.policy_id}</span>
-                          <span className="font-mono tabular-nums text-slate-400">
-                            sim {hit.similarity_score.toFixed(3)}
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-slate-500">#{idx + 1}</span>
+                            <span className="font-mono font-semibold text-blue-400">{hit.policy_id}</span>
+                          </div>
+                          <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                            score {hit.similarity_score.toFixed(3)}
+                            {hit.pre_rerank_rank ? ` (RRF #${hit.pre_rerank_rank})` : ""}
                           </span>
                         </div>
                         <div className="mt-0.5 text-xs font-medium text-slate-200">{hit.title}</div>
+                        {(typeof hit.dense_score === "number" || typeof hit.bm25_score === "number") && (
+                          <div className="mt-1 font-mono text-[10px] text-slate-500 tabular-nums">
+                            dense={hit.dense_score?.toFixed(3) ?? "—"} · bm25={hit.bm25_score?.toFixed(3) ?? "—"} · rrf=
+                            {hit.rrf_score?.toFixed(3) ?? "—"}
+                            {typeof hit.rerank_score === "number" ? ` · rerank=${hit.rerank_score.toFixed(3)}` : ""}
+                          </div>
+                        )}
                       </button>
                     ))}
                   </div>

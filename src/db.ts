@@ -63,6 +63,9 @@ export class WorkbenchDB {
         vendor_scope TEXT,
         rule_text TEXT NOT NULL,
         effective_date TEXT NOT NULL,
+        source_doc TEXT,
+        chunk_type TEXT NOT NULL DEFAULT 'clause',
+        parent_section TEXT,
         content_hash TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -176,6 +179,20 @@ export class WorkbenchDB {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
+
+    // Safe additive column migration for existing ap_policies tables
+    const policyCols = this.db.prepare("PRAGMA table_info(ap_policies)").all() as { name: string }[];
+    if (policyCols.length > 0) {
+      if (!policyCols.some((c) => c.name === "source_doc")) {
+        this.db.exec("ALTER TABLE ap_policies ADD COLUMN source_doc TEXT;");
+      }
+      if (!policyCols.some((c) => c.name === "chunk_type")) {
+        this.db.exec("ALTER TABLE ap_policies ADD COLUMN chunk_type TEXT NOT NULL DEFAULT 'clause';");
+      }
+      if (!policyCols.some((c) => c.name === "parent_section")) {
+        this.db.exec("ALTER TABLE ap_policies ADD COLUMN parent_section TEXT;");
+      }
+    }
 
     // Ensure clean migration if an older workbench.db from earlier step exists without new columns
     const cols = this.db.prepare("PRAGMA table_info(reconciliation_threads)").all() as { name: string }[];
@@ -519,7 +536,7 @@ export class WorkbenchDB {
     const rows = this.db
       .prepare(`
         SELECT p.policy_id, p.category, p.title, p.vendor_scope, p.rule_text,
-               p.effective_date, p.updated_at,
+               p.effective_date, p.updated_at, p.source_doc, p.chunk_type, p.parent_section,
                CASE WHEN v.policy_id IS NOT NULL AND v.content_hash = p.content_hash THEN 1 ELSE 0 END AS has_dense
         FROM ap_policies p
         LEFT JOIN policy_vectors v ON v.policy_id = p.policy_id
@@ -535,6 +552,9 @@ export class WorkbenchDB {
       rule_text: String(r.rule_text),
       effective_date: String(r.effective_date),
       updated_at: String(r.updated_at),
+      source_doc: (r.source_doc as string | null) ?? null,
+      chunk_type: ((r.chunk_type as string | null) ?? "clause") as PolicyDocument["chunk_type"],
+      parent_section: (r.parent_section as string | null) ?? null,
       has_dense_vector: Number(r.has_dense) === 1,
     }));
   }
@@ -546,34 +566,100 @@ export class WorkbenchDB {
     vendor_scope: string | null;
     rule_text: string;
     effective_date: string;
+    source_doc?: string | null;
+    chunk_type?: "clause" | "table" | "narrative";
+    parent_section?: string | null;
   }): PolicyDocument {
     const content_hash = sha16(`${input.title}|${input.vendor_scope ?? ""}|${input.rule_text}`);
     const now = new Date().toISOString();
+    const id = input.policy_id.trim().toUpperCase();
     this.db
       .prepare(`
-        INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, content_hash, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, source_doc, chunk_type, parent_section, content_hash, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(policy_id) DO UPDATE SET
           category = excluded.category,
           title = excluded.title,
           vendor_scope = excluded.vendor_scope,
           rule_text = excluded.rule_text,
           effective_date = excluded.effective_date,
+          source_doc = COALESCE(excluded.source_doc, ap_policies.source_doc),
+          chunk_type = excluded.chunk_type,
+          parent_section = COALESCE(excluded.parent_section, ap_policies.parent_section),
           content_hash = excluded.content_hash,
           updated_at = excluded.updated_at
       `)
       .run(
-        input.policy_id.trim().toUpperCase(),
+        id,
         input.category,
         input.title.trim(),
         input.vendor_scope?.trim() || null,
         input.rule_text.trim(),
         input.effective_date,
+        input.source_doc?.trim() || null,
+        input.chunk_type || "clause",
+        input.parent_section?.trim() || null,
         content_hash,
         now
       );
 
-    return this.getPolicies().find((p) => p.policy_id === input.policy_id.trim().toUpperCase())!;
+    return this.getPolicies().find((p) => p.policy_id === id)!;
+  }
+
+  upsertPolicyBatch(
+    items: Array<{
+      policy_id: string;
+      category: PolicyCategory;
+      title: string;
+      vendor_scope: string | null;
+      rule_text: string;
+      effective_date: string;
+      source_doc?: string | null;
+      chunk_type?: "clause" | "table" | "narrative";
+      parent_section?: string | null;
+    }>
+  ): number {
+    if (items.length === 0) return 0;
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, source_doc, chunk_type, parent_section, content_hash, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(policy_id) DO UPDATE SET
+          category = excluded.category,
+          title = excluded.title,
+          vendor_scope = excluded.vendor_scope,
+          rule_text = excluded.rule_text,
+          effective_date = excluded.effective_date,
+          source_doc = excluded.source_doc,
+          chunk_type = excluded.chunk_type,
+          parent_section = excluded.parent_section,
+          content_hash = excluded.content_hash,
+          updated_at = excluded.updated_at
+      `);
+      for (const item of items) {
+        const content_hash = sha16(`${item.title}|${item.vendor_scope ?? ""}|${item.rule_text}`);
+        stmt.run(
+          item.policy_id.trim().toUpperCase(),
+          item.category,
+          item.title.trim(),
+          item.vendor_scope?.trim() || null,
+          item.rule_text.trim(),
+          item.effective_date,
+          item.source_doc?.trim() || null,
+          item.chunk_type || "narrative",
+          item.parent_section?.trim() || null,
+          content_hash,
+          now
+        );
+      }
+      this.db.exec("COMMIT;");
+      return items.length;
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   getUnindexedPolicies(): Array<PolicyDocument & { content_hash: string }> {
@@ -595,6 +681,9 @@ export class WorkbenchDB {
       rule_text: String(r.rule_text),
       effective_date: String(r.effective_date),
       updated_at: String(r.updated_at),
+      source_doc: (r.source_doc as string | null) ?? null,
+      chunk_type: ((r.chunk_type as string | null) ?? "clause") as PolicyDocument["chunk_type"],
+      parent_section: (r.parent_section as string | null) ?? null,
       content_hash: String(r.content_hash),
     }));
   }
@@ -967,6 +1056,9 @@ export class WorkbenchDB {
         human_override_count: Number(tel.overrides),
         policy_count: policies.length,
         dense_vector_count: this.getDenseVectorCount(),
+        chunked_doc_count: policies.filter((p) => Boolean(p.source_doc)).length,
+        qdrant_configured: Boolean(process.env.QDRANT_URL),
+        qdrant_collection: process.env.QDRANT_URL ? process.env.QDRANT_COLLECTION || "kenya_ap_policies" : null,
         ollama_configured: Boolean(process.env.OLLAMA_BASE_URL),
         ollama_model: process.env.OLLAMA_VISION_MODEL || "qwen2.5vl:3b",
       },

@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from src import db as db_mod
 from src import intake, intake_graph
+from src.chunker import chunk_policy_document, extract_markdown_from_pdf_bytes
 from src.graph import build_reconciliation_graph
 from src.vector_store import PolicyVectorStore
 
@@ -51,6 +52,15 @@ class PolicyUpsertRequest(BaseModel):
 class PolicySearchRequest(BaseModel):
     query: str
     top_k: int = 6
+    mode: str = "hybrid_rerank"
+
+
+class PolicyIngestRequest(BaseModel):
+    doc_name: str
+    raw_text: str
+    category: str = "tax_etims"
+    vendor_scope: str | None = None
+    max_chunk_chars: int = 900
 
 
 @asynccontextmanager
@@ -90,6 +100,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "policy_count": len(policies),
         "dense_vector_count": sum(1 for p in policies if p["has_dense_vector"]),
+        "qdrant_configured": bool(os.getenv("QDRANT_URL")),
         "ai_engine": os.getenv("AP_AI_ENGINE", "ollama"),
     }
 
@@ -137,7 +148,51 @@ def search_policies(req: PolicySearchRequest) -> dict[str, Any]:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
     top_k = max(1, min(20, req.top_k))
-    return app.state.vector_store.search(req.query.strip(), top_k=top_k)
+    return app.state.vector_store.search(req.query.strip(), top_k=top_k, mode=req.mode)
+
+
+@app.post("/policies/ingest-doc")
+def ingest_policy_markdown(req: PolicyIngestRequest) -> dict[str, Any]:
+    if not req.raw_text.strip():
+        raise HTTPException(status_code=400, detail="Document text cannot be empty.")
+    chunks = chunk_policy_document(
+        req.doc_name,
+        req.raw_text,
+        category=req.category,
+        vendor_scope=req.vendor_scope,
+        max_chunk_chars=req.max_chunk_chars,
+    )
+    saved = db_mod.upsert_policy_batch(chunks, db_path=DB_PATH)
+    sync = app.state.vector_store.sync_embeddings()
+    return {
+        "saved_count": saved,
+        "table_chunks": sum(1 for c in chunks if c["chunk_type"] == "table"),
+        "chunks": chunks,
+        "sync": sync,
+    }
+
+
+@app.post("/policies/ingest-pdf")
+async def ingest_policy_pdf(
+    file: UploadFile = File(...),
+    category: str = "tax_etims",
+    vendor_scope: str | None = None,
+) -> dict[str, Any]:
+    raw = await file.read()
+    md = extract_markdown_from_pdf_bytes(raw)
+    chunks = chunk_policy_document(
+        file.filename or "uploaded_policy.pdf",
+        md,
+        category=category,
+        vendor_scope=vendor_scope,
+    )
+    saved = db_mod.upsert_policy_batch(chunks, db_path=DB_PATH)
+    sync = app.state.vector_store.sync_embeddings()
+    return {
+        "saved_count": saved,
+        "table_chunks": sum(1 for c in chunks if c["chunk_type"] == "table"),
+        "sync": sync,
+    }
 
 
 @app.post("/policies/reindex")

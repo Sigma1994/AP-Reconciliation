@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS ap_policies (
     vendor_scope TEXT,
     rule_text TEXT NOT NULL,
     effective_date TEXT NOT NULL,
+    source_doc TEXT,
+    chunk_type TEXT NOT NULL DEFAULT 'clause',
+    parent_section TEXT,
     content_hash TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -264,6 +267,13 @@ def init_db(db_path: Path | None = None) -> Path:
     path = Path(db_path) if db_path else DEFAULT_DB_PATH
     with get_conn(path) as conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(ap_policies)").fetchall()}
+        if "source_doc" not in cols:
+            conn.execute("ALTER TABLE ap_policies ADD COLUMN source_doc TEXT;")
+        if "chunk_type" not in cols:
+            conn.execute("ALTER TABLE ap_policies ADD COLUMN chunk_type TEXT NOT NULL DEFAULT 'clause';")
+        if "parent_section" not in cols:
+            conn.execute("ALTER TABLE ap_policies ADD COLUMN parent_section TEXT;")
         _seed_policies(conn)
         _seed_ledger(conn)
     return path
@@ -323,7 +333,8 @@ def get_policies(category: str | None = None, db_path: Path | None = None) -> li
     with get_conn(db_path) as conn:
         sql = """
             SELECT p.policy_id, p.category, p.title, p.vendor_scope, p.rule_text,
-                   p.effective_date, p.content_hash, p.updated_at,
+                   p.effective_date, p.source_doc, p.chunk_type, p.parent_section,
+                   p.content_hash, p.updated_at,
                    CASE WHEN v.policy_id IS NOT NULL AND v.content_hash = p.content_hash THEN 1 ELSE 0 END AS has_dense_vector,
                    v.embedding_model
             FROM ap_policies p
@@ -345,6 +356,9 @@ def upsert_policy(
     rule_text: str,
     vendor_scope: str | None = None,
     effective_date: str | None = None,
+    source_doc: str | None = None,
+    chunk_type: str = "clause",
+    parent_section: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     pid = policy_id.strip().upper()
@@ -354,17 +368,83 @@ def upsert_policy(
     with get_conn(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, content_hash, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, source_doc, chunk_type, parent_section, content_hash, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(policy_id) DO UPDATE SET
                 category = excluded.category,
                 title = excluded.title,
                 vendor_scope = excluded.vendor_scope,
                 rule_text = excluded.rule_text,
                 effective_date = excluded.effective_date,
+                source_doc = COALESCE(excluded.source_doc, ap_policies.source_doc),
+                chunk_type = excluded.chunk_type,
+                parent_section = COALESCE(excluded.parent_section, ap_policies.parent_section),
                 content_hash = excluded.content_hash,
                 updated_at = excluded.updated_at
             """,
-            (pid, category, title.strip(), (vendor_scope or "").strip() or None, rule_text.strip(), eff, ch, now),
+            (
+                pid,
+                category,
+                title.strip(),
+                (vendor_scope or "").strip() or None,
+                rule_text.strip(),
+                eff,
+                (source_doc or "").strip() or None,
+                chunk_type or "clause",
+                (parent_section or "").strip() or None,
+                ch,
+                now,
+            ),
         )
     return next(p for p in get_policies(db_path=db_path) if p["policy_id"] == pid)
+
+
+def upsert_policy_batch(items: list[dict[str, Any]], db_path: Path | None = None) -> int:
+    if not items:
+        return 0
+    now = utc_now_iso()
+    with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for item in items:
+                pid = str(item["policy_id"]).strip().upper()
+                title = str(item["title"]).strip()
+                rule_text = str(item["rule_text"]).strip()
+                vendor_scope = (item.get("vendor_scope") or "").strip() or None
+                eff = item.get("effective_date") or now[:10]
+                ch = policy_content_hash(title, vendor_scope, rule_text)
+                conn.execute(
+                    """
+                    INSERT INTO ap_policies (policy_id, category, title, vendor_scope, rule_text, effective_date, source_doc, chunk_type, parent_section, content_hash, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(policy_id) DO UPDATE SET
+                        category = excluded.category,
+                        title = excluded.title,
+                        vendor_scope = excluded.vendor_scope,
+                        rule_text = excluded.rule_text,
+                        effective_date = excluded.effective_date,
+                        source_doc = excluded.source_doc,
+                        chunk_type = excluded.chunk_type,
+                        parent_section = excluded.parent_section,
+                        content_hash = excluded.content_hash,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        pid,
+                        item["category"],
+                        title,
+                        vendor_scope,
+                        rule_text,
+                        eff,
+                        (item.get("source_doc") or "").strip() or None,
+                        item.get("chunk_type") or "narrative",
+                        (item.get("parent_section") or "").strip() or None,
+                        ch,
+                        now,
+                    ),
+                )
+            conn.execute("COMMIT;")
+            return len(items)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise

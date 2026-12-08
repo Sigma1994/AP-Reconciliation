@@ -24,11 +24,12 @@ Document Upload (PNG/JPG/WEBP/PDF) or Reconciliation Query
 |---|---|
 | `src/policies_seed.py` | 33 Kenyan B2B AP policy clauses & supplier Master SOPs (`POL-TAX-001`–`008`, `POL-MATCH-001`–`008`, `POL-CTRL-001`–`006`, `SOP-VEND-001`–`011`). |
 | `src/db.py` | SQLite `WAL` persistence (`busy_timeout=5000`, `foreign_keys=ON`), `ap_policies`, `policy_vectors`, POs, invoices, payments, SHA-256 `intake_documents`, partial unique index `idx_recon_one_reconciled_invoice`, and append-only `audit_log` triggers (`trg_audit_no_update`, `trg_audit_no_delete`). |
-| `src/vector_store.py` | SQLite-persisted Vector DB (`PolicyVectorStore`) supporting Ollama (`nomic-embed-text`), Gemini (`gemini-embedding-2`), and deterministic 256-d hashed dense embeddings with incremental `content_hash` sync + lexical/vendor-scope hybrid scoring. |
+| `src/chunker.py` | Table-aware PDF (`pymupdf` `find_tables()`) & Markdown chunker preserving headers across split schedules and section lineage. |
+| `src/vector_store.py` | Production Hybrid RAG (`PolicyVectorStore`): Okapi BM25 + Dense Cosine (`nomic-embed-text`, `gemini-embedding-2`, or `local_hash_256d`) fused via Reciprocal Rank Fusion (`RRF, k=60`) -> Stage-2 Cross-Feature Reranker, backed by SQLite or optional Qdrant Cloud (`QDRANT_URL`). |
 | `src/intake.py` & `src/intake_graph.py` | Image/PDF intake (`pymupdf` selectable-text fast path vs `qwen2.5vl:3b` / Gemini vision), DD/MM/YYYY date normalization, SHA-256 deduplication, line-item extraction, and `BEGIN IMMEDIATE` invoice creation. |
 | `src/kenya_compliance.py` & `src/reconciler.py` | Fuzzy vendor resolution (`rapidfuzz`, `>= 82%` auto / `< 82%` review), KRA eTIMS CU & PIN validation, `2% WHVAT` / `5% Resident WHT` / `3% Contractual WHT` detection, split-payment aggregation, and monotonic atomic commits. |
 | `src/investigator.py` & `src/nodes.py` | Retrieves Top-6 AP policies from `PolicyVectorStore` and synthesizes a grounded `InvestigationBrief` whose `cited_policies` are strictly validated against retrieved `Policy ID`s (`recommended_action` is forced to `reject` on deterministic hard blocks). |
-| `src/api.py` | FastAPI service exposing `/intake`, `/reconcile`, `/resume/{thread_id}`, `/policies`, `/policies/search`, `/policies/reindex`, `/ledger`, `/audit/{thread_id}`, and `/metrics`. |
+| `src/api.py` | FastAPI service exposing `/intake`, `/reconcile`, `/resume/{thread_id}`, `/policies`, `/policies/search`, `/policies/ingest-doc`, `/policies/ingest-pdf`, `/policies/reindex`, `/ledger`, `/audit/{thread_id}`, and `/metrics`. |
 
 ---
 
@@ -69,9 +70,11 @@ Document Upload (PNG/JPG/WEBP/PDF) or Reconciliation Query
 ## Evaluation & Benchmarks
 
 ```bash
-python -m scripts.evaluate --no-ollama   # parser baseline + Policy Vector DB Recall@6 + routing accuracy
-python -m scripts.evaluate               # adds local Ollama (qwen3:4b) extraction comparison
-python -m scripts.eval_vision            # compares qwen2.5vl:3b vs minicpm-v on samples/*.png
+python -m scripts.evaluate --rag-only              # 25-query 4-way RAG ablation (BM25 vs Dense vs Hybrid RRF vs Reranker)
+python -m scripts.evaluate --rag-only --scale 25000 # 25k-record distractor stress test
+python -m scripts.evaluate --no-ollama             # full RAG + parser baseline + routing eval
+python -m scripts.evaluate                         # adds local Ollama (qwen3:4b) extraction comparison
+python -m scripts.eval_vision                      # compares qwen2.5vl:3b vs minicpm-v on samples/*.png
 ```
 
 ---

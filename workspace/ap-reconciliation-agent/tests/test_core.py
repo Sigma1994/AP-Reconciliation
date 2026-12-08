@@ -5,7 +5,8 @@ import sqlite3
 import tempfile
 import unittest
 
-from src.db import get_conn, get_policies, init_db, log_audit, upsert_policy
+from src.chunker import chunk_policy_document
+from src.db import get_conn, get_policies, init_db, log_audit, upsert_policy, upsert_policy_batch
 from src.investigator import investigate_variance
 from src.kenya_compliance import detect_kenyan_withholding, is_valid_etims_cu, is_valid_kra_pin, vendor_similarity
 from src.reconciler import evaluate_match, persist_reconciliation
@@ -130,6 +131,56 @@ class CoreAPReconciliationTests(unittest.TestCase):
         # Subsequent reconciliation attempt on same invoice must hard-block
         rep6_again = evaluate_match("INV-9006", db_path=self.db_path)
         self.assertTrue(any("already reconciled" in f.lower() for f in rep6_again["blocking_flags"]))
+
+    def test_table_aware_chunking_preserves_headers(self) -> None:
+        doc = """# Kenya Withholding & Insurance Schedule
+
+## Statutory Tax Rate Schedule
+| Category | Rate | Threshold | Return |
+|---|---|---|---|
+| Appointed Agent WHVAT | 2% net | All taxable supplies | WHVAT-01 |
+| Management & Legal WHT | 5% net | KES 24,000 monthly | WHT-03 |
+| Engineering Contractors | 3% gross | KES 24,000 contract | WHT-03 |
+| Marine Transit Insurance | Exempt 16% VAT | Per policy schedule | IRA-B |
+| Commercial Fleet Excess | 10% deductible | KES 50,000 minimum | IRA-CLAIM |
+"""
+        chunks = chunk_policy_document(
+            "KE_Tax_Table.md",
+            doc,
+            category="tax_etims",
+            max_chunk_chars=260,
+        )
+        table_chunks = [c for c in chunks if c["chunk_type"] == "table"]
+        self.assertGreaterEqual(len(table_chunks), 2)
+        for tc in table_chunks:
+            self.assertEqual(tc["parent_section"], "Statutory Tax Rate Schedule")
+            self.assertIn("| Category | Rate | Threshold | Return |", tc["rule_text"])
+
+        saved = upsert_policy_batch(chunks, db_path=self.db_path)
+        self.assertEqual(saved, len(chunks))
+
+    def test_hybrid_rrf_and_rerank_telemetry(self) -> None:
+        store = PolicyVectorStore(self.db_path)
+        res = store.search(
+            "Appointed agent withheld 2% of net subtotal leaving 14% VAT",
+            top_k=5,
+            mode="hybrid_rerank",
+        )
+        self.assertEqual(res["reranker_engine"], "cross_feature_reranker")
+        self.assertGreaterEqual(res["candidate_pool_size"], 25)
+        top_hit = res["hits"][0]
+        self.assertIn("dense_score", top_hit)
+        self.assertIn("bm25_score", top_hit)
+        self.assertIn("rrf_score", top_hit)
+        self.assertIn("rerank_score", top_hit)
+        self.assertIn("pre_rerank_rank", top_hit)
+        self.assertIn("POL-TAX-003", {h["policy_id"] for h in res["hits"]})
+
+    def test_rag_ablation_recall_at_5(self) -> None:
+        from scripts.evaluate import eval_rag
+
+        summary = eval_rag(scale_distractors=0)
+        self.assertGreaterEqual(summary["hybrid_rerank"]["recall_at_5"], 94.0)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ export interface PolicyDocument {
   rule_text: string;
   effective_date: string;
   updated_at: string;
+  source_doc?: string | null;
+  chunk_type?: "clause" | "table" | "narrative";
+  parent_section?: string | null;
   has_dense_vector?: boolean;
 }
 
@@ -33,7 +36,51 @@ export interface RetrievedPolicyHit {
   vendor_scope: string | null;
   rule_text: string;
   similarity_score: number;
-  retrieval_mode: "dense_vector" | "lexical_hybrid";
+  dense_score?: number;
+  bm25_score?: number;
+  rrf_score?: number;
+  rerank_score?: number;
+  pre_rerank_rank?: number;
+  chunk_type?: "clause" | "table" | "narrative";
+  source_doc?: string | null;
+  retrieval_mode:
+    | "qdrant_hybrid_reranked"
+    | "hybrid_rrf_reranked"
+    | "dense_vector"
+    | "lexical_hybrid";
+}
+
+export interface RagAblationRow {
+  pipeline: string;
+  recall_at_5: number;
+  mrr_at_5: number;
+  ndcg_at_5: number;
+  context_precision_at_5: number;
+  avg_latency_ms: number;
+}
+
+export interface RagEvalCaseResult {
+  id: string;
+  category: string;
+  query: string;
+  expected_ids: string[];
+  top5_ids: string[];
+  recall_at_5: number;
+  mrr_at_5: number;
+  ndcg_at_5: number;
+  rerank_helped: boolean;
+}
+
+export interface RagEvalReport {
+  evaluated_at: string;
+  corpus_size: number;
+  total_queries: number;
+  embedding_engine: string;
+  reranker_engine: string;
+  retrieval_backend: string;
+  citation_faithfulness: number;
+  ablation: RagAblationRow[];
+  sample_cases: RagEvalCaseResult[];
 }
 
 export interface InvoiceLineItem {
@@ -163,6 +210,9 @@ export interface ReconciliationThread {
     extraction_tokens?: { prompt: number; output: number; total: number } | null;
     embedding_engine: string;
     embedding_role?: string;
+    retrieval_backend?: string;
+    reranker_engine?: string;
+    candidate_pool_size?: number;
     vector_dimension?: number | null;
     dense_hits_count?: number;
     synthesis_engine?: string;
@@ -193,6 +243,9 @@ export interface TelemetryStats {
   human_override_count: number;
   policy_count: number;
   dense_vector_count: number;
+  chunked_doc_count: number;
+  qdrant_configured: boolean;
+  qdrant_collection: string | null;
   ollama_configured: boolean;
   ollama_model: string;
 }

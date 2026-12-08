@@ -295,9 +295,13 @@ export default function App() {
                   <PolicyKnowledgeBase
                     policies={state.policies}
                     denseVectorCount={state.telemetry.dense_vector_count}
+                    chunkedDocCount={state.telemetry.chunked_doc_count}
+                    qdrantConfigured={state.telemetry.qdrant_configured}
+                    qdrantCollection={state.telemetry.qdrant_collection}
                     highlightPolicyId={highlightPolicyId}
                     onSavePolicy={handleSavePolicy}
                     onReindexVectors={handleReindexVectors}
+                    onStateUpdated={(nextState) => setState(nextState)}
                   />
                 )}
                 {view === "ledger" && <StepLedger state={state} />}

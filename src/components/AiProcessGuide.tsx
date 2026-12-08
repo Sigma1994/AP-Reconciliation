@@ -125,21 +125,22 @@ const PIPELINE_STAGES: PipelineStageSpec[] = [
         "1. SOP-VEND-001 (sim 0.910, dense_vector)  2. POL-TAX-003 (sim 0.880, dense_vector)  3. POL-MATCH-008 (sim 0.742)",
     },
     technicalCore: [
-      "Incremental Content-Hash Sync: Every row in ap_policies carries a 16-char SHA-256 content_hash of (title | vendor_scope | rule_text). When an admin edits a clause, only changed rows are re-embedded into policy_vectors.",
-      "Hybrid Ranking Formula: Combines semantic vector similarity with exact lexical & vendor-scope signals: score = min(0.99, 0.85 * cosine(query_vec, doc_vec) + 0.20 * lexical_boost).",
-      "Supplier-Scope Boosting: If the query mentions a supplier name matching a policy's vendor_scope (e.g. 'Acacia' -> SOP-VEND-001), lexical_boost adds +0.25 so master vendor rules always surface in Top-6.",
+      "Table-Aware Policy & PDF Chunking (src/chunker.ts): Multi-page regulatory, tax, and insurance PDFs or Markdown schedules are split cleanly by section while preserving table headers across split chunks (chunk_type='table') and tracking parent_section.",
+      "True Dense + Sparse Hybrid Search (RRF): Combines semantic dense cosine rankings with Okapi BM25 sparse keyword/synonym rankings via Reciprocal Rank Fusion (1 / (60 + rank_dense) + 1 / (60 + rank_bm25)) to pull a Top-25 candidate pool.",
+      "2-Stage Cross-Feature & Listwise Re-ranking: A second-stage re-ranker scores the Top-25 RRF pool for exact entity/tax/phrase alignment and narrows to the final Top-6 citations, logging pre-rerank rank vs. final rerank score.",
+      "Incremental Content-Hash Sync: Every row carries a 16-char SHA-256 content_hash so only new or modified clauses/chunks are re-embedded.",
     ],
     geminiDetail: [
-      "Embedding model: gemini-embedding-2 produces 3072-dimensional dense float vectors for every policy (batched at concurrency = 8) and for each runtime investigation query.",
-      "Storage & math: Vectors are persisted as JSON in SQLite table policy_vectors and scored in-memory via exact L2-normalized dot-product cosine similarity.",
-      "Resilience: If the embedding API is unreachable or rate-limited, PolicyVectorStore gracefully degrades to lexical_hybrid_fallback without crashing the workflow.",
+      "Embedding & Backend: gemini-embedding-2 produces 3072-dimensional dense float vectors stored in SQLite policy_vectors (and synced to Qdrant Cloud when QDRANT_URL is configured).",
+      "Stage-2 Listwise Re-ranker: gemini-4-hydrogen scores the Top-12 RRF candidates with structured JSON relevance scores blended cleanly with cross-feature signals.",
+      "Live Eval Suite: Tab 2 includes a 25-query 4-way ablation benchmark (BM25 vs. Dense vs. Hybrid RRF vs. Hybrid RRF + Reranker) measuring Recall@5, MRR@5, nDCG@5, Context Precision, and Citation Faithfulness.",
     ],
     ollamaDetail: [
-      "Embedding model: Local Ollama nomic-embed-text via POST /api/embed keeps all policy text and embedding queries inside the local host.",
-      "Zero-dependency offline fallback: In CI or air-gapped Python runs without an Ollama daemon, PolicyVectorStore uses local_hash_256d (a deterministic 256-dim signed Blake2b projection over tokens + character trigrams) achieving 5/5 Recall@6 on benchmark cases.",
+      "Embedding model: Local Ollama nomic-embed-text via POST /api/embed keeps all policy text and embedding queries inside the local host (with optional Qdrant collection sync).",
+      "Offline & Python Parity: Python src/vector_store.py implements the same Okapi BM25 + Dense Cosine RRF (k=60) + Stage-2 Re-ranker pipeline plus local_hash_256d projection for zero-dependency air-gapped CI.",
     ],
     safetyBoundary:
-      "Single-Database Integrity: Policies and their vectors live inside the same WAL-mode SQLite file as invoices and POs, eliminating stale external vector indexes.",
+      "Single-Database & Citation Grounding Integrity: Every cited policy_id is checked against the Top-6 retrieved records—any non-retrieved ID is stripped before reaching the accountant.",
   },
   {
     step: "Stage 4",

@@ -4,9 +4,11 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { GoogleGenAI, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
+import { chunkPolicyDocument } from "./src/chunker.ts";
 import { WorkbenchDB, sha16 } from "./src/db.ts";
 import { buildLedgerSnapshot, renderLedgerCsv, renderLedgerPdf, type LedgerFilter } from "./src/ledgerExport.ts";
-import { PolicyVectorStore } from "./src/vectorStore.ts";
+import { runRagEvaluation } from "./src/ragEval.ts";
+import { PolicyVectorStore, type RetrievalPipelineMode } from "./src/vectorStore.ts";
 import type {
   Currency,
   ExtractedDocument,
@@ -553,12 +555,18 @@ async function synthesizeInvestigation(params: {
       ? brief.confidence_label
       : "Medium";
 
+  // Strict citation grounding: discard any Policy ID not present in retrieved_company_policies
+  const allowedIds = new Set(params.retrievedPolicies.map((p) => p.policy_id.toUpperCase()));
+  const groundedCitations = (brief.cited_policies || []).filter((c) =>
+    allowedIds.has((c.policy_id || "").toUpperCase())
+  );
+
   return {
     brief: {
       ...brief,
       recommended_action: validAction,
       confidence_label: validConf,
-      cited_policies: brief.cited_policies || [],
+      cited_policies: groundedCitations,
     },
     engine: usedEngine,
     responseId,
@@ -641,15 +649,126 @@ async function startServer() {
   // Policy Vector Store Endpoints
   app.post("/api/policies/search", async (req, res) => {
     try {
-      const { query, topK } = req.body as { query?: string; topK?: number };
+      const { query, topK, mode, useLlmReranker } = req.body as {
+        query?: string;
+        topK?: number;
+        mode?: RetrievalPipelineMode;
+        useLlmReranker?: boolean;
+      };
       if (!query?.trim()) {
         res.status(400).json({ error: "Provide a search query." });
         return;
       }
-      const result = await vectorStore.search(query.trim(), Math.min(20, Math.max(1, Number(topK || 6))));
+      const result = await vectorStore.search(
+        query.trim(),
+        Math.min(20, Math.max(1, Number(topK || 6))),
+        { mode: mode || "hybrid_rerank", useLlmReranker: Boolean(useLlmReranker) }
+      );
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Vector search failed" });
+    }
+  });
+
+  app.post("/api/policies/ingest-doc", async (req, res) => {
+    try {
+      const {
+        docName,
+        rawText,
+        base64Pdf,
+        category,
+        vendorScope,
+        maxChunkChars,
+        commit,
+      } = req.body as {
+        docName?: string;
+        rawText?: string;
+        base64Pdf?: string;
+        category?: PolicyCategory;
+        vendorScope?: string | null;
+        maxChunkChars?: number;
+        commit?: boolean;
+      };
+
+      if (!docName?.trim() || (!rawText?.trim() && !base64Pdf)) {
+        res.status(400).json({ error: "Provide a document name and either policy text/Markdown or a PDF upload." });
+        return;
+      }
+
+      let effectiveText = rawText?.trim() || "";
+      let extractedVia = "direct_text_markdown";
+
+      if (base64Pdf && !effectiveText) {
+        const ai = requireGeminiClient();
+        const pdfResp = await ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: {
+            parts: [
+              { inlineData: { mimeType: "application/pdf", data: base64Pdf } },
+              {
+                text:
+                  "Convert this policy, regulatory, or insurance PDF into clean Markdown. " +
+                  "Preserve section headings with # / ## and keep EVERY numeric table, schedule, tax band, or deductible schedule as complete GitHub-flavored Markdown tables (| col | ... |) without summarizing or dropping rows.",
+              },
+            ],
+          },
+        });
+        effectiveText = (pdfResp.text || "").trim();
+        extractedVia = `${MODEL_NAME}_pdf_to_markdown`;
+      }
+
+      if (!effectiveText) {
+        res.status(400).json({ error: "No readable text or tables could be extracted from the document." });
+        return;
+      }
+
+      const chunks = chunkPolicyDocument({
+        docName: docName.trim(),
+        rawText: effectiveText,
+        category: category || "tax_etims",
+        vendorScope: vendorScope ?? null,
+        maxChunkChars: maxChunkChars ? Number(maxChunkChars) : 900,
+      });
+
+      if (chunks.length === 0) {
+        res.status(400).json({ error: "Document produced zero chunks. Check formatting or section content." });
+        return;
+      }
+
+      if (commit === false) {
+        res.json({
+          preview: true,
+          extracted_via: extractedVia,
+          extracted_markdown: effectiveText,
+          chunk_count: chunks.length,
+          table_chunks: chunks.filter((c) => c.chunk_type === "table").length,
+          chunks,
+        });
+        return;
+      }
+
+      const savedCount = db.upsertPolicyBatch(chunks);
+      const syncInfo = await vectorStore.syncEmbeddings();
+      res.json({
+        preview: false,
+        extracted_via: extractedVia,
+        saved_count: savedCount,
+        table_chunks: chunks.filter((c) => c.chunk_type === "table").length,
+        chunks,
+        sync: syncInfo,
+        state: db.getState(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Document chunking failed" });
+    }
+  });
+
+  app.post("/api/policies/eval", async (_req, res) => {
+    try {
+      const report = await runRagEvaluation(db, vectorStore);
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "RAG evaluation failed" });
     }
   });
 
@@ -816,7 +935,10 @@ async function startServer() {
         .filter(Boolean)
         .join("\n");
 
-      const ragResult = await vectorStore.search(ragQuery, 6);
+      const ragResult = await vectorStore.search(ragQuery, 6, {
+        mode: "hybrid_rerank",
+        useLlmReranker: engine !== "ollama",
+      });
 
       // Stage 4: AI Investigation Agent Synthesis grounded in SQL + Vector DB Policies
       const synthRes = await synthesizeInvestigation({
@@ -896,7 +1018,10 @@ async function startServer() {
           extraction_response_id: extractRes.responseId,
           extraction_tokens: extractRes.tokens,
           embedding_engine: ragResult.embedding_engine,
-          embedding_role: `Embedded query & ranked ${ragResult.total_searched} policies (${ragResult.dense_hits_count} dense cosine hits)`,
+          embedding_role: `Top-${ragResult.candidate_pool_size} Hybrid RRF (Dense + BM25) over ${ragResult.total_searched} records -> Reranked Top-${ragResult.hits.length}`,
+          retrieval_backend: ragResult.retrieval_backend,
+          reranker_engine: ragResult.reranker_engine,
+          candidate_pool_size: ragResult.candidate_pool_size,
           vector_dimension: ragResult.vector_dimension,
           dense_hits_count: ragResult.dense_hits_count,
           synthesis_engine: synthRes.engine,
