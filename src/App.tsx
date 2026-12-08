@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpenCheck, Cpu, Database, RotateCcw, Sparkles } from "lucide-react";
+import { BookOpenCheck, Cpu, Database, Info, RotateCcw, Sparkles } from "lucide-react";
 import type { PolicyCategory, ReconciliationThread, WorkbenchState } from "./types";
+import { AboutView } from "./components/AboutView";
 import { AiProcessGuide } from "./components/AiProcessGuide";
 import { InvestigationWorkspace } from "./components/InvestigationWorkspace";
 import { PolicyKnowledgeBase } from "./components/PolicyKnowledgeBase";
 import { StepLedger } from "./components/StepLedger";
 
-type ViewKey = "investigate" | "policies" | "ledger" | "process";
+type ViewKey = "investigate" | "policies" | "ledger" | "process" | "about";
 
 const NAV_ITEMS: {
   key: ViewKey;
@@ -37,6 +38,12 @@ const NAV_ITEMS: {
     label: "4. AI & ML Process",
     breadcrumb: "End-to-End AI & ML Architecture",
     icon: Cpu,
+  },
+  {
+    key: "about",
+    label: "5. About",
+    breadcrumb: "About & Pipeline Overview",
+    icon: Info,
   },
 ];
 
@@ -295,6 +302,15 @@ export default function App() {
                 )}
                 {view === "ledger" && <StepLedger state={state} />}
                 {view === "process" && <AiProcessGuide state={state} />}
+                {view === "about" && (
+                  <AboutView
+                    state={state}
+                    onNavigate={(targetView) => {
+                      setError(null);
+                      setView(targetView);
+                    }}
+                  />
+                )}
               </>
             )}
           </div>
